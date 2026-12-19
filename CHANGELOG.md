@@ -1,3 +1,21 @@
+# [2.0.0](https://github.com/Negri234279/cloudflare-ddns/compare/v1.6.1...v2.0.0) (2026-12-19)
+
+
+* refactor!: rewrite Cloudflare DDNS service in Rust ([e17c31c](https://github.com/Negri234279/cloudflare-ddns/commit/e17c31c2969eb63b9f8fc91b69d0819a0ffc3833))
+
+
+### Features
+
+* **infra:** standardize observability stack and pi-infra sync ([044efa9](https://github.com/Negri234279/cloudflare-ddns/commit/044efa9d08ad564810fd136d419490d484352c6f))
+
+
+### BREAKING CHANGES
+
+* CF_DNS_RECORD_ID is no longer used; the record is resolved
+from CF_DOMAIN. The image entrypoint is now the Rust binary.
+
+Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>
+
 ## [1.6.1](https://github.com/Negri234279/cloudflare-ddns/compare/v1.6.0...v1.6.1) (2025-12-21)
 
 
