@@ -1,0 +1,94 @@
+# DEVELOPMENT stack for cloudflare-ddns — the app + its own Prometheus + a local
+# Grafana to verify metrics and dashboards. Loopback-only ports.
+#
+#   docker compose -f infra/dev/docker-compose.yml up -d --build
+#   docker compose -f infra/dev/docker-compose.yml down -v   # wipes data
+#
+# Service names are unified with prod (`cloudflare-ddns`, `cloudflare-ddns-prometheus`)
+# so the shared observability configs in ../observability work byte-identically.
+# Container names carry a -dev suffix so a prod stack can coexist on the host.
+name: cloudflare-ddns-dev
+
+x-common: &common
+  networks: [cloudflare-ddns-dev-net]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: '10m', max-file: '3' }
+
+services:
+  cloudflare-ddns:
+    <<: *common
+    build:
+      context: ../..
+      dockerfile: infra/Dockerfile
+    image: negrii/cloudflare-ddns:dev
+    container_name: cloudflare-ddns-dev
+    # App credentials (CF_*) come from the repo-root .env if present.
+    env_file:
+      - path: ../../.env
+        required: false
+    environment:
+      CF_INTERVAL: ${CF_INTERVAL:-30}
+      METRICS_ADDR: 0.0.0.0:8080
+      CF_STATE_FILE: /data/last_ip
+      TZ: ${TZ:-Europe/Madrid}
+    volumes:
+      - ddns-state:/data
+    ports:
+      # Loopback-only: curl /metrics and /healthz directly while developing.
+      - '127.0.0.1:18080:8080'
+
+  cloudflare-ddns-prometheus:
+    <<: *common
+    image: prom/prometheus:v3.5.0
+    container_name: cloudflare-ddns-prometheus-dev
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../observability/prometheus/rules:/etc/prometheus/rules:ro
+      - ./scrape.d:/etc/prometheus/scrape.d:ro
+      - prometheus-data:/prometheus
+    ports:
+      # 19091 to avoid clashing with other local prometheus instances.
+      - '${OBS_BIND_HOST:-127.0.0.1}:19091:9090'
+
+  # Blackbox exporter — in prod this is the SHARED core exporter on `monitoring`;
+  # dev runs its own so the /healthz probe panel populates. Uses the image's
+  # built-in default config (which already ships the http_2xx module).
+  cloudflare-ddns-blackbox:
+    <<: *common
+    image: prom/blackbox-exporter:v0.27.0
+    container_name: cloudflare-ddns-blackbox-dev
+
+  cloudflare-ddns-grafana:
+    <<: *common
+    image: grafana/grafana:12.1.0
+    container_name: cloudflare-ddns-grafana-dev
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: 'true'
+    volumes:
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      # 13010: Grafana's 3000 range is WinNAT-reserved on Windows 11.
+      - '${OBS_BIND_HOST:-127.0.0.1}:13010:3000'
+    depends_on:
+      - cloudflare-ddns-prometheus
+
+networks:
+  cloudflare-ddns-dev-net:
+    name: cloudflare-ddns-dev-net
+    driver: bridge
+
+volumes:
+  ddns-state: { name: cloudflare-ddns-state-dev }
+  prometheus-data: { name: cloudflare-ddns-prometheus-dev }
+  grafana-data: { name: cloudflare-ddns-grafana-dev }

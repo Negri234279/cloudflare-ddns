@@ -4,6 +4,7 @@
 //! `CF_DNS_RECORD_ID` (the record is now auto-discovered by name).
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// Supported DNS record types.
@@ -35,13 +36,8 @@ impl RecordType {
     }
 }
 
-/// Optional Prometheus Pushgateway configuration.
-#[derive(Debug, Clone)]
-pub struct MetricsConfig {
-    pub pushgateway_url: String,
-    pub job: String,
-    pub instance: String,
-}
+/// Default address the metrics/health HTTP server binds to.
+pub const DEFAULT_METRICS_ADDR: &str = "0.0.0.0:8080";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -55,12 +51,9 @@ pub struct Config {
     pub create_if_missing: bool,
     pub ip_providers: Vec<String>,
     pub state_file: String,
-    pub heartbeat_file: String,
-    pub metrics: Option<MetricsConfig>,
+    /// Address for the `/metrics` + `/healthz` HTTP server (Prometheus scrapes it).
+    pub metrics_addr: SocketAddr,
 }
-
-/// Default path for the liveness heartbeat file used by the Docker HEALTHCHECK.
-pub const DEFAULT_HEARTBEAT_FILE: &str = "/tmp/ddns-heartbeat";
 
 impl Config {
     pub fn from_env() -> Result<Self> {
@@ -99,19 +92,11 @@ impl Config {
         let state_file =
             optional("CF_STATE_FILE").unwrap_or_else(|| "/data/last_ip".to_string());
 
-        let heartbeat_file = optional("CF_HEARTBEAT_FILE")
-            .unwrap_or_else(|| DEFAULT_HEARTBEAT_FILE.to_string());
-
-        let metrics = match optional("PROMETHEUS_PUSHGATEWAY_URL") {
-            Some(url) if !url.is_empty() => Some(MetricsConfig {
-                pushgateway_url: url.trim_end_matches('/').to_string(),
-                job: optional("PROMETHEUS_JOB")
-                    .unwrap_or_else(|| "cloudflare-ddns".to_string()),
-                instance: optional("PROMETHEUS_INSTANCE")
-                    .unwrap_or_else(|| hostname().unwrap_or_else(|| domain.clone())),
-            }),
-            _ => None,
-        };
+        let metrics_addr_raw =
+            optional("METRICS_ADDR").unwrap_or_else(|| DEFAULT_METRICS_ADDR.to_string());
+        let metrics_addr = metrics_addr_raw
+            .parse::<SocketAddr>()
+            .with_context(|| format!("invalid METRICS_ADDR '{metrics_addr_raw}' (expected host:port)"))?;
 
         Ok(Config {
             api_token,
@@ -124,8 +109,7 @@ impl Config {
             create_if_missing,
             ip_providers,
             state_file,
-            heartbeat_file,
-            metrics,
+            metrics_addr,
         })
     }
 }
@@ -163,10 +147,6 @@ fn parse_bool_or(key: &str, default: bool) -> Result<bool> {
         },
         None => Ok(default),
     }
-}
-
-fn hostname() -> Option<String> {
-    std::env::var("HOSTNAME").ok().filter(|v| !v.is_empty())
 }
 
 /// Validates the detected content against the configured record type.

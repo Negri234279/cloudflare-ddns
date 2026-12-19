@@ -20,4 +20,4 @@ scripts/
 .env
 .env.example
 .dockerignore
-docker-compose.yml
+infra/

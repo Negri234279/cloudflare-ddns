@@ -52,12 +52,15 @@ ENV TZ=Europe/Madrid \
     CF_INTERVAL=300 \
     CF_RECORD_TYPE=A \
     CF_STATE_FILE=/data/last_ip \
-    CF_HEARTBEAT_FILE=/tmp/ddns-heartbeat
+    METRICS_ADDR=0.0.0.0:8080
 
 USER ddns
 VOLUME ["/data"]
 
-# Liveness check: the binary writes a heartbeat each loop; this verifies it is fresh.
+# Prometheus scrapes /metrics here; the HEALTHCHECK probes /healthz.
+EXPOSE 8080
+
+# Liveness check: the binary's `healthcheck` subcommand GETs the local /healthz.
 HEALTHCHECK --interval=60s --timeout=5s --start-period=20s --retries=3 \
     CMD ["/usr/local/bin/cloudflare-ddns", "healthcheck"]
 

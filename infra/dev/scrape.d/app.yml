@@ -1,0 +1,23 @@
+# DEV app target: the cloudflare-ddns container on the dev network, plus a
+# /healthz liveness probe via the dev blackbox exporter. In prod the probe uses
+# the SHARED core blackbox-exporter on `monitoring` (see prod/scrape.d/app.yml).
+scrape_configs:
+  - job_name: cloudflare-ddns
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['cloudflare-ddns:8080']
+
+  - job_name: blackbox-app
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets: ['http://cloudflare-ddns:8080/healthz']
+        labels: { name: app }
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: 'cloudflare-ddns-blackbox:9115'

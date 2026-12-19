@@ -1,5 +1,6 @@
 mod cloudflare;
 mod config;
+mod http;
 mod ip;
 mod log;
 mod metrics;
@@ -7,12 +8,14 @@ mod state;
 
 use anyhow::{Context, Result};
 use config::Config;
+use metrics::{Metrics, Stage};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
-    // Healthcheck subcommand used by the Docker HEALTHCHECK. It only reads the
-    // heartbeat file + interval, so it stays cheap and does not need full config.
+    // Healthcheck subcommand used by the Docker HEALTHCHECK: probes the local
+    // /healthz endpoint over HTTP. Cheap and needs no full config.
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         std::process::exit(healthcheck());
     }
@@ -36,8 +39,25 @@ async fn main() {
             cfg.interval.as_secs(),
         ),
     );
-    if cfg.metrics.is_some() {
-        log::info("📈", "Prometheus Pushgateway metrics enabled");
+
+    let metrics = Arc::new(Metrics::new(
+        env!("CARGO_PKG_VERSION"),
+        arch,
+        &cfg.domain,
+        cfg.record_type.as_str(),
+    ));
+
+    // Start the metrics/health HTTP server (fail-fast on bind).
+    let health_threshold = (cfg.interval.as_secs() as i64).saturating_mul(2).saturating_add(30);
+    match http::bind(cfg.metrics_addr).await {
+        Ok(listener) => {
+            log::info("📈", format!("metrics/health server on http://{}", cfg.metrics_addr));
+            tokio::spawn(http::run(listener, metrics.clone(), health_threshold));
+        }
+        Err(e) => {
+            log::error(format!("failed to bind metrics server on {}: {e}", cfg.metrics_addr));
+            std::process::exit(1);
+        }
     }
 
     let client = match reqwest::Client::builder()
@@ -56,43 +76,13 @@ async fn main() {
 
     // Main loop: run immediately, then every `interval`, until Ctrl-C / SIGTERM.
     loop {
-        let updated = match run_once(&client, &cfg, &mut state).await {
-            Ok(updated) => {
-                if let Some(m) = &cfg.metrics {
-                    metrics::push(
-                        &client,
-                        m,
-                        &metrics::Snapshot {
-                            success: true,
-                            updated,
-                            run_timestamp: chrono::Local::now().timestamp(),
-                        },
-                    )
-                    .await;
-                }
-                updated
-            }
-            Err(e) => {
-                log::error(format!("{e:#}"));
-                if let Some(m) = &cfg.metrics {
-                    metrics::push(
-                        &client,
-                        m,
-                        &metrics::Snapshot {
-                            success: false,
-                            updated: false,
-                            run_timestamp: chrono::Local::now().timestamp(),
-                        },
-                    )
-                    .await;
-                }
-                false
-            }
-        };
-        let _ = updated;
+        let now = chrono::Local::now().timestamp();
+        metrics.record_run(now);
 
-        // Liveness heartbeat: proves the loop is alive regardless of the result.
-        touch_heartbeat(&cfg.heartbeat_file);
+        match run_once(&client, &cfg, &mut state, &metrics).await {
+            Ok(()) => metrics.record_success(now),
+            Err(e) => log::error(format!("{e:#}")),
+        }
 
         tokio::select! {
             _ = tokio::time::sleep(cfg.interval) => {}
@@ -104,64 +94,66 @@ async fn main() {
     }
 }
 
-/// Performs one check. Returns `Ok(true)` if an API write occurred.
+/// Performs one check, updating metrics as it goes.
 async fn run_once(
     client: &reqwest::Client,
     cfg: &Config,
     state: &mut state::State,
-) -> Result<bool> {
+    metrics: &Metrics,
+) -> Result<()> {
     // 1. Detect current public IP (the desired record content for A records).
-    let ip = ip::detect_public_ipv4(client, &cfg.ip_providers)
-        .await
-        .context("could not determine public IP")?;
+    let ip = match ip::detect_public_ipv4(client, &cfg.ip_providers).await {
+        Ok(ip) => ip,
+        Err(e) => {
+            metrics.inc_error(Stage::Ip);
+            return Err(e).context("could not determine public IP");
+        }
+    };
     let content = ip.to_string();
     config::validate_content(cfg.record_type, &content)?;
+    metrics.set_current_ip(&content);
 
     // 2. Fast path: unchanged since last applied value -> no API calls at all.
     if state.last() == Some(content.as_str()) {
         log::info("ℹ️", format!("IP unchanged ({content})"));
-        return Ok(false);
+        return Ok(());
     }
 
-    let cf = cloudflare::Cloudflare::new(
-        client,
-        cfg.api_token.clone(),
-        cfg.zone_id.clone(),
-    );
+    let cf = cloudflare::Cloudflare::new(client, cfg.api_token.clone(), cfg.zone_id.clone());
 
     // 3. Look up the existing record by name.
-    let record = cf
-        .find_record(cfg.record_type.as_str(), &cfg.domain)
-        .await
-        .context("failed to look up DNS record")?;
+    metrics.inc_api_call();
+    let record = match cf.find_record(cfg.record_type.as_str(), &cfg.domain).await {
+        Ok(r) => r,
+        Err(e) => {
+            metrics.inc_error(Stage::Lookup);
+            return Err(e).context("failed to look up DNS record");
+        }
+    };
 
     match record {
         // Record already has the right content (e.g. first run after restart).
         Some(r) if r.content == content => {
-            log::info(
-                "✅",
-                format!("record already up to date ({content}); caching state"),
-            );
+            log::info("✅", format!("record already up to date ({content}); caching state"));
             state.save(&content);
-            Ok(false)
+            Ok(())
         }
         // Record exists but differs -> update it.
         Some(r) => {
             let previous = state.last().unwrap_or(&r.content).to_string();
             log::info("🔄", format!("IP changed: {previous} → {content}"));
-            cf.update_record(
-                &r.id,
-                cfg.record_type.as_str(),
-                &cfg.domain,
-                &content,
-                cfg.ttl,
-                cfg.proxied,
-            )
-            .await
-            .context("failed to update DNS record")?;
+            metrics.inc_api_call();
+            if let Err(e) = cf
+                .update_record(&r.id, cfg.record_type.as_str(), &cfg.domain, &content, cfg.ttl, cfg.proxied)
+                .await
+            {
+                metrics.inc_error(Stage::Update);
+                return Err(e).context("failed to update DNS record");
+            }
             state.save(&content);
+            metrics.record_update(chrono::Local::now().timestamp());
             log::info("✅", format!("DNS updated to {content}"));
-            Ok(true)
+            Ok(())
         }
         // Record missing -> create it (if allowed).
         None => {
@@ -172,72 +164,69 @@ async fn run_once(
                     cfg.record_type.as_str()
                 );
             }
-            log::info(
-                "➕",
-                format!("record '{}' not found, creating it", cfg.domain),
-            );
-            cf.create_record(
-                cfg.record_type.as_str(),
-                &cfg.domain,
-                &content,
-                cfg.ttl,
-                cfg.proxied,
-            )
-            .await
-            .context("failed to create DNS record")?;
+            log::info("➕", format!("record '{}' not found, creating it", cfg.domain));
+            metrics.inc_api_call();
+            if let Err(e) = cf
+                .create_record(cfg.record_type.as_str(), &cfg.domain, &content, cfg.ttl, cfg.proxied)
+                .await
+            {
+                metrics.inc_error(Stage::Create);
+                return Err(e).context("failed to create DNS record");
+            }
             state.save(&content);
+            metrics.record_update(chrono::Local::now().timestamp());
             log::info("✅", format!("DNS record created with {content}"));
-            Ok(true)
+            Ok(())
         }
     }
 }
 
-/// Writes the current Unix timestamp to the heartbeat file (best effort).
-fn touch_heartbeat(path: &str) {
-    let now = chrono::Local::now().timestamp();
-    let _ = std::fs::write(path, now.to_string());
-}
-
-/// Healthcheck: the service is healthy if the heartbeat was written recently.
-/// Returns a process exit code (0 = healthy, 1 = unhealthy).
-///
-/// The staleness threshold scales with `CF_INTERVAL` so slow polling intervals
-/// don't produce false negatives: `interval * 2 + 30s` of grace.
+/// Healthcheck subcommand: HTTP GET to the local `/healthz`. Exit 0 if 200.
 fn healthcheck() -> i32 {
-    let path = std::env::var("CF_HEARTBEAT_FILE")
+    let addr = std::env::var("METRICS_ADDR")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| config::DEFAULT_HEARTBEAT_FILE.to_string());
+        .unwrap_or_else(|| config::DEFAULT_METRICS_ADDR.to_string());
 
-    let interval: i64 = std::env::var("CF_INTERVAL")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(300);
-    let threshold = interval.saturating_mul(2).saturating_add(30);
+    let port = match addr.rsplit(':').next().and_then(|p| p.trim().parse::<u16>().ok()) {
+        Some(p) => p,
+        None => {
+            eprintln!("unhealthy: invalid METRICS_ADDR '{addr}'");
+            return 1;
+        }
+    };
 
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
+    match http_get_status(port) {
+        Ok(200) => 0,
+        Ok(code) => {
+            eprintln!("unhealthy: /healthz returned HTTP {code}");
+            1
+        }
         Err(e) => {
-            eprintln!("unhealthy: cannot read heartbeat {path}: {e}");
-            return 1;
+            eprintln!("unhealthy: {e}");
+            1
         }
-    };
-
-    let ts: i64 = match contents.trim().parse() {
-        Ok(ts) => ts,
-        Err(_) => {
-            eprintln!("unhealthy: invalid heartbeat contents in {path}");
-            return 1;
-        }
-    };
-
-    let age = chrono::Local::now().timestamp() - ts;
-    if age <= threshold {
-        0
-    } else {
-        eprintln!("unhealthy: heartbeat is {age}s old (threshold {threshold}s)");
-        1
     }
+}
+
+/// Blocking HTTP GET of `/healthz` on loopback; returns the status code.
+fn http_get_status(port: u16) -> std::io::Result<u16> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp)?;
+    resp.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad status line"))
 }
 
 /// Resolves when the process receives Ctrl-C or (on Unix) SIGTERM.

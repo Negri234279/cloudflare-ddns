@@ -16,10 +16,11 @@ Mantiene actualizado automáticamente un registro DNS de tipo **A** de Cloudflar
   * `linux/amd64` (PC / VPS)
   * `linux/arm/v7` (Raspberry Pi 3)
   * `linux/arm64` (Raspberry Pi 4 y 5)
-* ✅ Métricas opcionales para **Prometheus Pushgateway**
+* ✅ **Métricas Prometheus** en `/metrics` (modelo *scrape*, como el resto del homelab)
 * ✅ Logs con **fecha y hora local** (configurable con `TZ`)
 * ✅ Usuario **no root** (mejor seguridad)
-* ✅ **HEALTHCHECK** integrado (heartbeat de liveness) y **etiquetas OCI** (versión, revisión, fecha…)
+* ✅ **HEALTHCHECK** integrado (HTTP `/healthz`) y **etiquetas OCI** (versión, revisión, fecha…)
+* ✅ Stacks de **observabilidad** `infra/dev` e `infra/prod` + **sync automático** a `pi-infra`
 * ✅ **Versionado semántico automático** (Semantic Release) + publicación en Docker Hub y GHCR
 
 ---
@@ -66,7 +67,7 @@ Consulta [`.env.example`](./.env.example) para la lista completa.
 
 ---
 
-### 2️⃣ `docker-compose.yml`
+### 2️⃣ `docker-compose.yml` (uso independiente)
 
 ```yaml
 services:
@@ -80,12 +81,13 @@ services:
     volumes:
       - ddns-state:/data   # persiste la última IP entre reinicios
     restart: unless-stopped
+    # Opcional: exponer /metrics para scrapearlo desde tu Prometheus.
+    # ports:
+    #   - "8080:8080"
 
 volumes:
   ddns-state:
 ```
-
----
 
 ### 3️⃣ Levantar el servicio
 
@@ -93,6 +95,9 @@ volumes:
 docker compose up -d
 docker logs -f cloudflare-ddns
 ```
+
+> 🏠 **Homelab (pi-infra):** para la integración estándar con observabilidad usa
+> los stacks de [`infra/`](./infra/) — ver [Observabilidad](#-observabilidad) más abajo.
 
 ---
 
@@ -138,22 +143,77 @@ Cloudflare Dashboard → tu dominio → **Overview** → Zone ID.
 | `CF_CREATE_IF_MISSING`       |      | `true`                     | Crear el registro si no existe                          |
 | `CF_IP_PROVIDERS`            |      | `ipify, icanhazip`         | Proveedores de IP (texto plano, separados por coma)     |
 | `CF_STATE_FILE`              |      | `/data/last_ip`            | Ruta del cache de la última IP                          |
+| `METRICS_ADDR`               |      | `0.0.0.0:8080`             | Dirección del servidor HTTP `/metrics` + `/healthz`     |
 | `TZ`                         |      | `Europe/Madrid`            | Zona horaria para los logs                              |
-| `PROMETHEUS_PUSHGATEWAY_URL` |      | — (desactivado)            | URL del Pushgateway; si se define, activa las métricas  |
-| `PROMETHEUS_JOB`             |      | `cloudflare-ddns`          | Etiqueta `job` de las métricas                          |
-| `PROMETHEUS_INSTANCE`        |      | hostname                   | Etiqueta `instance` de las métricas                     |
 
 ---
 
-## 📈 Métricas (Prometheus Pushgateway)
+## 📈 Observabilidad
 
-Si defines `PROMETHEUS_PUSHGATEWAY_URL`, tras cada comprobación se envían:
+El servicio expone métricas en `GET /metrics` (formato Prometheus) y un health
+check en `GET /healthz` — ambos en `METRICS_ADDR` (por defecto `:8080`). Modelo
+**pull**: Prometheus scrapea `/metrics` (no se usa Pushgateway).
 
-| Métrica                                         | Descripción                                   |
-| ----------------------------------------------- | --------------------------------------------- |
-| `cloudflare_ddns_up`                            | `1` si la última ejecución fue correcta       |
-| `cloudflare_ddns_last_run_timestamp_seconds`    | Timestamp Unix de la última ejecución         |
-| `cloudflare_ddns_record_updated`                | `1` si se escribió un cambio en esta ejecución|
+Métricas principales:
+
+| Métrica                                            | Tipo    | Descripción                               |
+| -------------------------------------------------- | ------- | ----------------------------------------- |
+| `cloudflare_ddns_build_info{version,arch,domain,…}`| gauge   | Info de build/runtime (constante 1)       |
+| `cloudflare_ddns_current_ip_info{ip}`              | gauge   | IP pública actual (como etiqueta)         |
+| `cloudflare_ddns_last_run_timestamp_seconds`       | gauge   | Última comprobación (Unix)                |
+| `cloudflare_ddns_last_success_timestamp_seconds`   | gauge   | Última comprobación correcta              |
+| `cloudflare_ddns_last_update_timestamp_seconds`    | gauge   | Última escritura de DNS                   |
+| `cloudflare_ddns_checks_total`                     | counter | Comprobaciones (ciclos)                   |
+| `cloudflare_ddns_updates_total`                    | counter | Escrituras de DNS                         |
+| `cloudflare_ddns_api_calls_total`                  | counter | Llamadas a la API de Cloudflare           |
+| `cloudflare_ddns_errors_total{stage}`              | counter | Errores por etapa (`ip/lookup/update/create`) |
+
+### Stacks `infra/`
+
+Siguen el estándar de [`pi-infra`](https://github.com/Negri234279/pi-infra)
+(patrón `apps/_template`): la app trae **solo su propio Prometheus**, que entra
+en la red `monitoring` para que el **Grafana central** lo consulte. Logs
+(vía el Alloy del core → Loki), Grafana, blackbox y Alertmanager son del core.
+
+```
+infra/
+├── Dockerfile       # imagen de la app (multi-arch, cargo-zigbuild)
+├── observability/   # dashboard, datasource y reglas de alerta (fuente única)
+├── dev/             # app + Prometheus + Grafana + blackbox (para probar en local)
+└── prod/            # app + Prometheus (se sincroniza a pi-infra; sin Grafana)
+```
+
+Detalle completo (puertos, servicios, despliegue) en [`infra/README.md`](./infra/README.md).
+
+**Dev (local):**
+
+```bash
+docker compose -f infra/dev/docker-compose.yml up -d --build
+# Grafana  → http://127.0.0.1:13010   (dashboard "Cloudflare DDNS · Overview")
+# Prometheus → http://127.0.0.1:19091
+# Métricas app → http://127.0.0.1:18080/metrics
+docker compose -f infra/dev/docker-compose.yml down -v   # limpiar
+```
+
+> En dev se incluye un blackbox-exporter propio para que el panel de sonda
+> `/healthz` tenga datos; en prod esa sonda la hace el blackbox del core.
+
+### Sync a `pi-infra`
+
+El workflow [`sync-pi-infra.yml`](./.github/workflows/sync-pi-infra.yml) abre una
+PR automática al repo `pi-infra` cuando cambia `infra/prod/**` o
+`infra/observability/**`, espejando (contrato en
+[`scripts/sync-pi-infra.sh`](./scripts/sync-pi-infra.sh)):
+
+```
+infra/prod/                        → apps/cloudflare-ddns/
+infra/observability/ (sin grafana) → apps/cloudflare-ddns/observability/
+dashboards                         → core/grafana/dashboards/cloudflare-ddns/
+datasource                         → core/grafana/provisioning/datasources/cloudflare-ddns.yml
+```
+
+> Requiere el secret de repo `PI_INFRA_SYNC_TOKEN` (PAT con `contents:write` +
+> `pull-requests:write` sobre `pi-infra`).
 
 ---
 
@@ -165,16 +225,17 @@ Compilar y ejecutar localmente (requiere Rust):
 cargo run
 ```
 
-Construir la imagen Docker para tu arquitectura:
+Construir la imagen Docker para tu arquitectura (el `Dockerfile` vive en `infra/`;
+el contexto sigue siendo la raíz del repo):
 
 ```bash
-docker build -t cloudflare-ddns .
+docker build -f infra/Dockerfile -t cloudflare-ddns .
 ```
 
 Construir multi‑arch (como en CI):
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm/v7,linux/arm64 -t cloudflare-ddns .
+docker buildx build -f infra/Dockerfile --platform linux/amd64,linux/arm/v7,linux/arm64 -t cloudflare-ddns .
 ```
 
 > La imagen cross‑compila con [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild), por lo que el compilador Rust **no** se ejecuta bajo emulación QEMU (builds mucho más rápidos).
