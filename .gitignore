@@ -1,1 +1,8 @@
+# Rust
+/target
+
+# Node tooling
 node_modules/
+
+# Local secrets / config (.env.example IS tracked)
+.env
