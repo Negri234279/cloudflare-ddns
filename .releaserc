@@ -7,7 +7,22 @@
         "@semantic-release/commit-analyzer",
         "@semantic-release/release-notes-generator",
         "@semantic-release/changelog",
-        "@semantic-release/git",
+        [
+            "@semantic-release/exec",
+            {
+                "prepareCmd": "bash scripts/bump-version.sh ${nextRelease.version}"
+            }
+        ],
+        [
+            "@semantic-release/git",
+            {
+                "assets": [
+                    "CHANGELOG.md",
+                    "Cargo.toml",
+                    "Cargo.lock"
+                ]
+            }
+        ],
         "@semantic-release/github"
     ]
 }

@@ -1,0 +1,23 @@
+# Rust build artifacts
+target/
+
+# Node tooling (husky, semantic-release, commitlint) — not needed to build the binary
+node_modules/
+package.json
+package-lock.json
+commitlint.config.cjs
+.husky/
+.releaserc
+scripts/
+
+# VCS & CI
+.git/
+.gitignore
+.github/
+
+# Docs & local config — not copied into the image
+*.md
+.env
+.env.example
+.dockerignore
+infra/
